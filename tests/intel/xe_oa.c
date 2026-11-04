@@ -2866,6 +2866,7 @@ static bool mem_is_zero(const void *vaddr, size_t len)
 
 #define UNBIND_CLOSE_BEFORE_REBIND	(1 << 0)
 #define UNBIND_STREAM_DISABLED		(1 << 1)
+#define UNBIND_EXEC_QUEUE		(1 << 2)
 
 #define UNBIND_MAX_STREAMS	16
 
@@ -2897,7 +2898,8 @@ static struct unbind_waiter unbind_reader_waiter, unbind_poller_waiter;
 static bool unbind_waiters_started;
 
 static void unbind_stream_open(struct unbind_stream *s, const struct drm_xe_oa_unit *oau,
-			       unsigned int flags)
+			       unsigned int flags, uint32_t exec_q,
+			       const struct drm_xe_engine_class_instance *hwe)
 {
 	struct intel_xe_perf_metric_set *test_set = oa_unit_metric_set(oau);
 	uint64_t fmt = test_set->perf_oa_format;
@@ -2920,6 +2922,14 @@ static void unbind_stream_open(struct unbind_stream *s, const struct drm_xe_oa_u
 	s->properties[n++] = oa_exponent_default;
 	if (flags & UNBIND_STREAM_DISABLED) {
 		s->properties[n++] = DRM_XE_OA_PROPERTY_OA_DISABLED;
+		s->properties[n++] = true;
+	}
+	if (exec_q) {
+		s->properties[n++] = DRM_XE_OA_PROPERTY_EXEC_QUEUE_ID;
+		s->properties[n++] = exec_q;
+		s->properties[n++] = DRM_XE_OA_PROPERTY_OA_ENGINE_INSTANCE;
+		s->properties[n++] = hwe->engine_instance;
+		s->properties[n++] = DRM_XE_OA_PROPERTY_NO_PREEMPT;
 		s->properties[n++] = true;
 	}
 	igt_assert_lte(n, ARRAY_SIZE(s->properties));
@@ -3152,14 +3162,22 @@ static void test_unbind_rebind(const struct drm_xe_oa_unit *oau0, unsigned int f
 {
 	struct unbind_stream *streams = unbind_streams;
 	struct unbind_stream *primary = &streams[0];
+	const struct drm_xe_engine_class_instance *hwe = NULL;
 	bool disabled = flags & UNBIND_STREAM_DISABLED;
+	uint32_t vm, exec_q = 0;
 	int ret, i;
 
 	igt_device_get_pci_slot_name(drm_fd, unbind_pci_slot);
 	igt_debug("Device %s\n", unbind_pci_slot);
 
+	if (flags & UNBIND_EXEC_QUEUE) {
+		hwe = oa_unit_engine(oau0);
+		vm = xe_vm_create(drm_fd, 0, 0);
+		exec_q = xe_exec_queue_create_deconst(drm_fd, vm, hwe, 0);
+	}
+
 	unbind_num_streams = 0;
-	unbind_stream_open(&streams[unbind_num_streams++], oau0, flags);
+	unbind_stream_open(&streams[unbind_num_streams++], oau0, flags, exec_q, hwe);
 	igt_debug("Opened %d OA stream(s)\n", unbind_num_streams);
 
 	/*
@@ -3197,7 +3215,10 @@ static void test_unbind_rebind(const struct drm_xe_oa_unit *oau0, unsigned int f
 		igt_reset_timeout();
 	}
 
-	/* Drop all state of the removed device, the drm fd also refers to it */
+	/*
+	 * Drop all state of the removed device, the drm fd also refers to it. The exec
+	 * queue and vm can't be destroyed on a removed device, they go with the drm fd.
+	 */
 	oa_device_fini();
 
 	igt_set_timeout(60, "xe bind timed out (wedged?)");
@@ -5703,6 +5724,7 @@ int igt_main_args("b:td", long_options, help_str, opt_handler, NULL)
 			{ "close", UNBIND_CLOSE_BEFORE_REBIND },
 			{ "open", 0 },
 			{ "disabled", UNBIND_STREAM_DISABLED },
+			{ "exec-queue", UNBIND_EXEC_QUEUE },
 		};
 
 		for (int i = 0; i < ARRAY_SIZE(unbind_variants); i++) {
