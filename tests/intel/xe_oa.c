@@ -2937,7 +2937,8 @@ static void unbind_rebind_recover(void)
 /**
  * SUBTEST: unbind-rebind-stream
  * Description: Open an OA stream and test the effects of unbind and rebind: the stream
- *		dies and the device works after rebind.
+ *		dies, no new streams can be opened on the removed device and the device
+ *		works after rebind.
  */
 static void test_unbind_rebind(const struct drm_xe_oa_unit *oau0, unsigned int flags)
 {
@@ -2965,6 +2966,10 @@ static void test_unbind_rebind(const struct drm_xe_oa_unit *oau0, unsigned int f
 
 	for (i = 0; i < unbind_num_streams; i++)
 		unbind_stream_check_dead(&streams[i], "after-unbind");
+
+	/* The drm fd of the removed device can't open new streams */
+	intel_xe_perf_ioctl_err(drm_fd, DRM_XE_OBSERVATION_OP_STREAM_OPEN, &primary->param,
+				ENODEV);
 
 	if (flags & UNBIND_CLOSE_BEFORE_REBIND) {
 		igt_set_timeout(60, "stream close timed out (wedged?)");
