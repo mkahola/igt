@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <time.h>
 #include <poll.h>
+#include <pthread.h>
 #include <math.h>
 
 #include "drm.h"
@@ -2864,6 +2865,7 @@ static bool mem_is_zero(const void *vaddr, size_t len)
 }
 
 #define UNBIND_CLOSE_BEFORE_REBIND	(1 << 0)
+#define UNBIND_STREAM_DISABLED		(1 << 1)
 
 #define UNBIND_MAX_STREAMS	16
 
@@ -2878,12 +2880,24 @@ struct unbind_stream {
 	size_t size;
 };
 
+struct unbind_waiter {
+	pthread_t thread;
+	int fd;
+	size_t report_size;
+	int ret;
+	int err;
+	short revents;
+};
+
 static char unbind_pci_slot[NAME_MAX];
 static bool unbind_state_stale;
 static struct unbind_stream unbind_streams[UNBIND_MAX_STREAMS];
 static int unbind_num_streams;
+static struct unbind_waiter unbind_reader_waiter, unbind_poller_waiter;
+static bool unbind_waiters_started;
 
-static void unbind_stream_open(struct unbind_stream *s, const struct drm_xe_oa_unit *oau)
+static void unbind_stream_open(struct unbind_stream *s, const struct drm_xe_oa_unit *oau,
+			       unsigned int flags)
 {
 	struct intel_xe_perf_metric_set *test_set = oa_unit_metric_set(oau);
 	uint64_t fmt = test_set->perf_oa_format;
@@ -2904,6 +2918,10 @@ static void unbind_stream_open(struct unbind_stream *s, const struct drm_xe_oa_u
 	s->properties[n++] = __ff(fmt);
 	s->properties[n++] = DRM_XE_OA_PROPERTY_OA_PERIOD_EXPONENT;
 	s->properties[n++] = oa_exponent_default;
+	if (flags & UNBIND_STREAM_DISABLED) {
+		s->properties[n++] = DRM_XE_OA_PROPERTY_OA_DISABLED;
+		s->properties[n++] = true;
+	}
 	igt_assert_lte(n, ARRAY_SIZE(s->properties));
 
 	s->param.num_properties = n / 2;
@@ -2986,6 +3004,109 @@ static void unbind_stream_check_dead(struct unbind_stream *s, const char *when)
 }
 
 /*
+ * Blocking read until it fails. Run on a disabled stream, which produces no OA data, so the
+ * read blocks until the stream dies.
+ */
+static void *unbind_reader(void *arg)
+{
+	struct unbind_waiter *w = arg;
+	size_t size = w->report_size * 64;
+	uint8_t *buf = malloc(size);
+
+	/* No igt_assert outside the main thread, report through the waiter result */
+	if (!buf) {
+		w->ret = -1;
+		w->err = ENOMEM;
+		return NULL;
+	}
+
+	/* buf must be freed if the thread is cancelled while blocked in read() */
+	pthread_cleanup_push(free, buf);
+	do {
+		w->ret = read(w->fd, buf, size);
+		w->err = errno;
+	} while (w->ret > 0 || (w->ret < 0 && (w->err == EINTR || w->err == EIO)));
+	pthread_cleanup_pop(1);
+
+	return NULL;
+}
+
+/* Poll until the stream reports an error, also on a disabled stream so it blocks */
+static void *unbind_poller(void *arg)
+{
+	struct unbind_waiter *w = arg;
+	struct pollfd pfd = { .fd = w->fd, .events = POLLIN };
+
+	do {
+		pfd.revents = 0;
+		w->ret = poll(&pfd, 1, -1);
+		w->err = errno;
+	} while ((w->ret > 0 && !(pfd.revents & (POLLERR | POLLHUP))) ||
+		 (w->ret < 0 && w->err == EINTR));
+
+	w->revents = pfd.revents;
+	return NULL;
+}
+
+static void unbind_waiters_start(struct unbind_stream *s)
+{
+	struct unbind_waiter *reader = &unbind_reader_waiter, *poller = &unbind_poller_waiter;
+
+	memset(reader, 0, sizeof(*reader));
+	memset(poller, 0, sizeof(*poller));
+	reader->fd = s->fd;
+	poller->fd = s->fd;
+	reader->report_size = s->report_size;
+
+	igt_assert_eq(pthread_create(&reader->thread, NULL, unbind_reader, reader), 0);
+	if (pthread_create(&poller->thread, NULL, unbind_poller, poller)) {
+		/* The reader is blocked in read(), cancel it to wake it up */
+		pthread_cancel(reader->thread);
+		pthread_join(reader->thread, NULL);
+		igt_assert_f(false, "failed to create poller thread\n");
+	}
+	unbind_waiters_started = true;
+
+	/* Let the waiters block */
+	usleep(100 * 1000);
+}
+
+static void unbind_waiters_join(void)
+{
+	struct unbind_waiter *reader = &unbind_reader_waiter, *poller = &unbind_poller_waiter;
+
+	igt_set_timeout(60, "OA stream waiters not woken up on unbind");
+	pthread_join(reader->thread, NULL);
+	pthread_join(poller->thread, NULL);
+	unbind_waiters_started = false;
+	igt_reset_timeout();
+
+	igt_debug("reader: ret=%d errno=%s\n", reader->ret, strerror(reader->err));
+	igt_assert_eq(reader->ret, -1);
+	igt_assert_eq(reader->err, ENODEV);
+
+	igt_debug("poller: ret=%d revents=0x%x\n", poller->ret, poller->revents);
+	igt_assert_eq(poller->ret, 1);
+	igt_assert_eq(poller->revents, POLLERR | POLLHUP);
+}
+
+/*
+ * Stop waiters left behind by a test that bailed out, e.g. a failed unbind or waiters that
+ * were not woken up by it. They are still blocked in read()/poll(), so cancel them.
+ */
+static void unbind_waiters_cancel(void)
+{
+	if (!unbind_waiters_started)
+		return;
+
+	pthread_cancel(unbind_reader_waiter.thread);
+	pthread_cancel(unbind_poller_waiter.thread);
+	pthread_join(unbind_reader_waiter.thread, NULL);
+	pthread_join(unbind_poller_waiter.thread, NULL);
+	unbind_waiters_started = false;
+}
+
+/*
  * Restore a bound device and fresh device state if an unbind/rebind test bailed out
  * half way, so the remaining subtests can run.
  */
@@ -2993,6 +3114,8 @@ static void unbind_rebind_recover(void)
 {
 	char path[PATH_MAX];
 	int i;
+
+	unbind_waiters_cancel();
 
 	for (i = 0; i < unbind_num_streams; i++) {
 		struct unbind_stream *s = &unbind_streams[i];
@@ -3021,24 +3144,32 @@ static void unbind_rebind_recover(void)
 /**
  * SUBTEST: unbind-rebind-stream
  * Description: Open OA streams with mmapped OA buffers and test the effects of unbind
- *		and rebind: streams die, mmaps read a zeroed dummy page and refuse access
- *		through /proc/self/mem, no new streams can be opened on the removed device
- *		and the device works after rebind.
+ *		and rebind: streams die, waiters are woken up, mmaps read a zeroed dummy
+ *		page and refuse access through /proc/self/mem, no new streams can be
+ *		opened on the removed device and the device works after rebind.
  */
 static void test_unbind_rebind(const struct drm_xe_oa_unit *oau0, unsigned int flags)
 {
 	struct unbind_stream *streams = unbind_streams;
 	struct unbind_stream *primary = &streams[0];
+	bool disabled = flags & UNBIND_STREAM_DISABLED;
 	int ret, i;
 
 	igt_device_get_pci_slot_name(drm_fd, unbind_pci_slot);
 	igt_debug("Device %s\n", unbind_pci_slot);
 
 	unbind_num_streams = 0;
-	unbind_stream_open(&streams[unbind_num_streams++], oau0);
+	unbind_stream_open(&streams[unbind_num_streams++], oau0, flags);
 	igt_debug("Opened %d OA stream(s)\n", unbind_num_streams);
 
-	unbind_stream_check_live(primary);
+	/*
+	 * A disabled stream produces no OA data, so a reader and a poller stay blocked on it
+	 * until unbind kills the stream
+	 */
+	if (disabled)
+		unbind_waiters_start(primary);
+	else
+		unbind_stream_check_live(primary);
 
 	/* Guard against a wedged unbind/bind */
 	igt_set_timeout(60, "xe unbind timed out (wedged?)");
@@ -3048,6 +3179,9 @@ static void test_unbind_rebind(const struct drm_xe_oa_unit *oau0, unsigned int f
 	ret = igt_pci_driver_unbind("xe", unbind_pci_slot);
 	igt_reset_timeout();
 	igt_assert_f(ret == 0, "xe unbind failed: %s\n", strerror(-ret));
+
+	if (disabled)
+		unbind_waiters_join();
 
 	for (i = 0; i < unbind_num_streams; i++)
 		unbind_stream_check_dead(&streams[i], "after-unbind");
@@ -5568,6 +5702,7 @@ int igt_main_args("b:td", long_options, help_str, opt_handler, NULL)
 		} unbind_variants[] = {
 			{ "close", UNBIND_CLOSE_BEFORE_REBIND },
 			{ "open", 0 },
+			{ "disabled", UNBIND_STREAM_DISABLED },
 		};
 
 		for (int i = 0; i < ARRAY_SIZE(unbind_variants); i++) {
