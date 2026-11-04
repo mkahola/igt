@@ -2831,6 +2831,26 @@ static void probe_stream_after_removal(int fd, const char *when)
 	igt_assert_eq(err, ENODEV);
 }
 
+/*
+ * Read through /proc/self/mem. The OA buffer mapping is VM_PFNMAP, so this goes through
+ * the vm_ops->access() of the mapping rather than through its page tables.
+ */
+static ssize_t read_proc_self_mem(const void *vaddr, void *buf, size_t len)
+{
+	ssize_t ret;
+	int fd, err;
+
+	fd = open("/proc/self/mem", O_RDONLY);
+	igt_assert_lte(0, fd);
+
+	ret = pread(fd, buf, len, (off_t)(uintptr_t)vaddr);
+	err = errno;
+	close(fd);
+	errno = err;
+
+	return ret;
+}
+
 static bool mem_is_zero(const void *vaddr, size_t len)
 {
 	const uint8_t *p = vaddr;
@@ -2868,6 +2888,7 @@ static void unbind_stream_open(struct unbind_stream *s, const struct drm_xe_oa_u
 	struct intel_xe_perf_metric_set *test_set = oa_unit_metric_set(oau);
 	uint64_t fmt = test_set->perf_oa_format;
 	struct drm_xe_oa_stream_info info = {};
+	uint32_t val;
 	int n = 0;
 
 	s->oa_unit_id = oau->oa_unit_id;
@@ -2899,6 +2920,9 @@ static void unbind_stream_open(struct unbind_stream *s, const struct drm_xe_oa_u
 
 	/* Fault in the mapping while the device is still bound */
 	(void)READ_ONCE(*(const volatile uint32_t *)s->vaddr);
+
+	/* vm_ops->access() works on the mapping while the device is bound */
+	igt_assert_eq(read_proc_self_mem(s->vaddr, &val, sizeof(val)), sizeof(val));
 }
 
 static void unbind_stream_close(struct unbind_stream *s)
@@ -2931,7 +2955,10 @@ static void unbind_stream_check_live(struct unbind_stream *s)
 static void unbind_stream_check_dead(struct unbind_stream *s, const char *when)
 {
 	size_t page_size = sysconf(_SC_PAGESIZE);
+	uint32_t val;
+	ssize_t ret;
 	void *vaddr;
+	int err;
 
 	igt_debug("[%s] checking stream on oa unit %d\n", when, s->oa_unit_id);
 
@@ -2943,6 +2970,14 @@ static void unbind_stream_check_dead(struct unbind_stream *s, const char *when)
 	 */
 	igt_assert(mem_is_zero(s->vaddr, page_size));
 	igt_assert(mem_is_zero((uint8_t *)s->vaddr + s->size - page_size, page_size));
+
+	/* vm_ops->access() on the mapping is refused once the device is gone */
+	ret = read_proc_self_mem(s->vaddr, &val, sizeof(val));
+	err = errno;
+	igt_debug("[%s] /proc/self/mem read: ret=%zd errno=%s\n", when, ret,
+		  ret < 0 ? strerror(err) : "-");
+	igt_assert_eq(ret, -1);
+	igt_assert_eq(err, EIO);
 
 	/* New mappings are refused */
 	vaddr = mmap(NULL, s->size, PROT_READ, MAP_PRIVATE, s->fd, 0);
@@ -2986,8 +3021,9 @@ static void unbind_rebind_recover(void)
 /**
  * SUBTEST: unbind-rebind-stream
  * Description: Open OA streams with mmapped OA buffers and test the effects of unbind
- *		and rebind: streams die, mmaps read a zeroed dummy page, no new streams can
- *		be opened on the removed device and the device works after rebind.
+ *		and rebind: streams die, mmaps read a zeroed dummy page and refuse access
+ *		through /proc/self/mem, no new streams can be opened on the removed device
+ *		and the device works after rebind.
  */
 static void test_unbind_rebind(const struct drm_xe_oa_unit *oau0, unsigned int flags)
 {
