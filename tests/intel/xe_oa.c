@@ -2831,6 +2831,18 @@ static void probe_stream_after_removal(int fd, const char *when)
 	igt_assert_eq(err, ENODEV);
 }
 
+static bool mem_is_zero(const void *vaddr, size_t len)
+{
+	const uint8_t *p = vaddr;
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		if (p[i])
+			return false;
+
+	return true;
+}
+
 #define UNBIND_CLOSE_BEFORE_REBIND	(1 << 0)
 
 #define UNBIND_MAX_STREAMS	16
@@ -2842,6 +2854,8 @@ struct unbind_stream {
 	struct intel_xe_oa_open_prop param;
 	size_t report_size;
 	int fd;
+	void *vaddr;
+	size_t size;
 };
 
 static char unbind_pci_slot[NAME_MAX];
@@ -2853,10 +2867,12 @@ static void unbind_stream_open(struct unbind_stream *s, const struct drm_xe_oa_u
 {
 	struct intel_xe_perf_metric_set *test_set = oa_unit_metric_set(oau);
 	uint64_t fmt = test_set->perf_oa_format;
+	struct drm_xe_oa_stream_info info = {};
 	int n = 0;
 
 	s->oa_unit_id = oau->oa_unit_id;
 	s->fd = -1;
+	s->vaddr = NULL;
 	s->properties[n++] = DRM_XE_OA_PROPERTY_OA_UNIT_ID;
 	s->properties[n++] = oau->oa_unit_id;
 	s->properties[n++] = DRM_XE_OA_PROPERTY_SAMPLE_OA;
@@ -2875,10 +2891,20 @@ static void unbind_stream_open(struct unbind_stream *s, const struct drm_xe_oa_u
 
 	s->fd = intel_xe_perf_ioctl(drm_fd, DRM_XE_OBSERVATION_OP_STREAM_OPEN, &s->param);
 	igt_assert_lte(0, s->fd);
+
+	do_ioctl(s->fd, DRM_XE_OBSERVATION_IOCTL_INFO, &info);
+	s->size = info.oa_buf_size;
+	s->vaddr = mmap(NULL, s->size, PROT_READ, MAP_PRIVATE, s->fd, 0);
+	igt_assert(s->vaddr != MAP_FAILED);
+
+	/* Fault in the mapping while the device is still bound */
+	(void)READ_ONCE(*(const volatile uint32_t *)s->vaddr);
 }
 
 static void unbind_stream_close(struct unbind_stream *s)
 {
+	igt_assert_eq(munmap(s->vaddr, s->size), 0);
+	s->vaddr = NULL;
 	close(s->fd);
 	s->fd = -1;
 }
@@ -2894,13 +2920,34 @@ static void unbind_stream_check_live(struct unbind_stream *s)
 	ret = read(s->fd, buf, sizeof(buf));
 	igt_debug("Pre-unbind read: ret=%d\n", ret);
 	igt_assert_lt(0, ret);
+
+	/*
+	 * Reports are written from the start of the OA buffer, so the mapping holds data
+	 * now. Makes the zeroed dummy page check after unbind meaningful.
+	 */
+	igt_assert(!mem_is_zero(s->vaddr, s->report_size));
 }
 
 static void unbind_stream_check_dead(struct unbind_stream *s, const char *when)
 {
+	size_t page_size = sysconf(_SC_PAGESIZE);
+	void *vaddr;
+
 	igt_debug("[%s] checking stream on oa unit %d\n", when, s->oa_unit_id);
 
 	probe_stream_after_removal(s->fd, when);
+
+	/*
+	 * Unbind zaps the existing mapping and refaults get a zeroed dummy page instead of
+	 * the OA buffer: check first and last page
+	 */
+	igt_assert(mem_is_zero(s->vaddr, page_size));
+	igt_assert(mem_is_zero((uint8_t *)s->vaddr + s->size - page_size, page_size));
+
+	/* New mappings are refused */
+	vaddr = mmap(NULL, s->size, PROT_READ, MAP_PRIVATE, s->fd, 0);
+	igt_assert(vaddr == MAP_FAILED);
+	igt_assert_eq(errno, ENODEV);
 }
 
 /*
@@ -2915,6 +2962,8 @@ static void unbind_rebind_recover(void)
 	for (i = 0; i < unbind_num_streams; i++) {
 		struct unbind_stream *s = &unbind_streams[i];
 
+		if (s->vaddr && s->vaddr != MAP_FAILED)
+			munmap(s->vaddr, s->size);
 		if (s->fd >= 0)
 			close(s->fd);
 	}
@@ -2936,9 +2985,9 @@ static void unbind_rebind_recover(void)
 
 /**
  * SUBTEST: unbind-rebind-stream
- * Description: Open an OA stream and test the effects of unbind and rebind: the stream
- *		dies, no new streams can be opened on the removed device and the device
- *		works after rebind.
+ * Description: Open OA streams with mmapped OA buffers and test the effects of unbind
+ *		and rebind: streams die, mmaps read a zeroed dummy page, no new streams can
+ *		be opened on the removed device and the device works after rebind.
  */
 static void test_unbind_rebind(const struct drm_xe_oa_unit *oau0, unsigned int flags)
 {
