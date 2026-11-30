@@ -797,6 +797,13 @@ check_one_scale_max_crc(data_t *d, igt_crtc_t *crtc, igt_output_t *output,
 		/* Both planes scaled at once, each into its own band. */
 		scale_plane_set(plane, a, rot, a->dst_scaled, 0, 0);
 		scale_plane_set(overlay, a, rot, a->dst_scaled, ox, oy);
+		if (!scale_try_commit(display)) {
+			/* e.g. 64bpp on joiner b+c, which share one dbuf slice pair */
+			igt_info("Primary and overlay %s don't fit together "
+				 "unscaled, skipping two plane steps\n", a->name);
+			igt_plane_set_fb(overlay, NULL);
+			continue;
+		}
 		igt_display_commit2(display, COMMIT_ATOMIC);
 		igt_pipe_crc_collect_crc(pipe_crc, &both_ref_crc);
 
