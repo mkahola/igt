@@ -234,7 +234,7 @@ test_planes_on_pipe_with_output(data_t *data, igt_plane_t *plane, uint64_t modif
 
 	/* yellow sprite plane in lower left corner */
 	if (!setup_plane(data, plane))
-		return 0;
+		goto cleanup;
 
 	igt_display_commit2(&data->display, COMMIT_ATOMIC);
 
@@ -259,6 +259,7 @@ test_planes_on_pipe_with_output(data_t *data, igt_plane_t *plane, uint64_t modif
 	igt_plane_set_fb(plane, NULL);
 	tested++;
 
+cleanup:
 	igt_plane_set_fb(primary, NULL);
 
 	igt_remove_fb(data->drm_fd, &data->fb_plane[1]);
