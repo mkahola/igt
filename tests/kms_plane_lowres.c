@@ -102,35 +102,40 @@ get_lowres_mode(int drmfd, igt_output_t *output,
 	return *min;
 }
 
-static igt_plane_t *first_sdr_plane(igt_output_t *output, uint32_t devid)
+static igt_plane_t *first_sdr_plane(data_t *data)
 {
-        int index;
+	int index;
 
-        index = intel_display_ver(devid) <= 9 ? 0 : SDR_PLANE_BASE;
+	if (!is_intel_device(data->drm_fd))
+		return igt_output_get_plane_type(data->output, DRM_PLANE_TYPE_PRIMARY);
 
-        return igt_output_get_plane(output, index);
+	index = intel_display_ver(data->devid) <= 9 ? 0 : SDR_PLANE_BASE;
+
+	return igt_output_get_plane(data->output, index);
 }
 
-static bool is_sdr_plane(const igt_plane_t *plane, uint32_t devid)
+static bool is_sdr_plane(const data_t *data, const igt_plane_t *plane)
 {
-        if (intel_display_ver(devid) <= 9)
-                return true;
+	if (!is_intel_device(data->drm_fd))
+		return false;
 
-        return plane->index >= SDR_PLANE_BASE;
+	if (intel_display_ver(data->devid) <= 9)
+		return true;
+
+	return plane->index >= SDR_PLANE_BASE;
 }
+
 /*
  * Mixing SDR and HDR planes results in a CRC mismatch, so use the first
  * SDR/HDR plane as the main plane matching the SDR/HDR type of the sprite
  * plane under test.
  */
-static igt_plane_t *compatible_main_plane(igt_plane_t *plane,
-					  igt_output_t *output,
-					  uint32_t devid)
+static igt_plane_t *compatible_main_plane(data_t *data, igt_plane_t *plane)
 {
-        if (is_sdr_plane(plane, devid))
-                return first_sdr_plane(output, devid);
+	if (is_sdr_plane(data, plane))
+		return first_sdr_plane(data);
 
-        return igt_output_get_plane_type(output, DRM_PLANE_TYPE_PRIMARY);
+	return igt_output_get_plane_type(data->output, DRM_PLANE_TYPE_PRIMARY);
 }
 
 static bool setup_plane(data_t *data, igt_plane_t *plane)
@@ -138,8 +143,8 @@ static bool setup_plane(data_t *data, igt_plane_t *plane)
 	struct igt_fb *fb;
 
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY ||
-	    plane == first_sdr_plane(data->output, data->devid) ||
-		plane->type == DRM_PLANE_TYPE_CURSOR)
+	    plane == first_sdr_plane(data) ||
+	    plane->type == DRM_PLANE_TYPE_CURSOR)
 		return false;
 
 	fb = &data->fb_plane[0];
@@ -191,7 +196,7 @@ test_planes_on_pipe_with_output(data_t *data, igt_plane_t *plane, uint64_t modif
 	igt_plane_t *primary;
 	igt_crc_t crc_lowres, crc_hires1, crc_hires2;
 
-	primary = compatible_main_plane(plane, data->output, data->devid);
+	primary = compatible_main_plane(data, plane);
 	mode = igt_output_get_mode(data->output);
 	mode_lowres = get_lowres_mode(data->drm_fd, data->output, mode);
 
@@ -270,6 +275,10 @@ test_planes_on_pipe(data_t *data, uint64_t modifier)
 {
 	igt_plane_t *plane;
 	unsigned tested = 0;
+
+	igt_require_f(igt_crtc_count_plane_type(data->crtc,
+						DRM_PLANE_TYPE_OVERLAY) > 0,
+		      "No overlay planes found\n");
 
 	for_each_plane_on_crtc(data->crtc,
 			       plane)
