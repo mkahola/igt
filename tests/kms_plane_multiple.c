@@ -453,8 +453,11 @@ static void
 test_plane_position(data_t *data, igt_crtc_t *crtc, igt_output_t *output,
 		    uint64_t modifier)
 {
-	int n_planes = opt.all_planes ?
-			crtc->n_planes : DEFAULT_N_PLANES;
+	int n_planes = crtc->n_planes;
+
+	igt_require(n_planes >= 2);
+	if (!opt.all_planes)
+		n_planes = min(n_planes, DEFAULT_N_PLANES);
 
 	if (!opt.user_seed)
 		opt.seed = time(NULL);
@@ -506,6 +509,7 @@ static void test_plane_position_2_display(data_t *data, igt_crtc_t *crtc1,
 	igt_info("Testing with seed %u\n", opt.seed);
 
 	n_planes = min(crtc1->n_planes, crtc2->n_planes);
+	igt_require(n_planes >= 2);
 	if (!opt.all_planes)
 		n_planes = min(n_planes, DEFAULT_N_PLANES);
 
