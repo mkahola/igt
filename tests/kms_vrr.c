@@ -64,9 +64,13 @@
  * Description: Test to switch RR seamlessly without modeset.
  * Mega feature: General Display Features
  *
- * SUBTEST: seamless-rr-switch-virtual
- * Description: Test to create a Virtual Mode in VRR range and switch to it
- * 		without a full modeset.
+ * SUBTEST: seamless-rr-switch-virtual-top-down
+ * Description: Vrr seamless refresh rate switch for virtual modes, traversing
+ *              the full range from the highest to the lowest refresh rate.
+ *
+ * SUBTEST: seamless-rr-switch-virtual-bottom-up
+ * Description: Vrr seamless refresh rate switch for virtual modes, traversing
+ *              the full range from the lowest to the highest refresh rate.
  *
  * SUBTEST: lobf
  * Description: Test to validate link-off between active frames in non-psr
@@ -108,6 +112,9 @@
 
 #define LOBF_IDLE_DURATION_NS (1000000000ull)
 
+/* Refresh rate step (Hz) of the virtual RR sweeps. */
+#define VIRTUAL_RR_STEP_HZ 10
+
 enum {
 	TEST_BASIC = 1 << 0,
 	TEST_DPMS = 1 << 1,
@@ -115,9 +122,10 @@ enum {
 	TEST_FLIPLINE = 1 << 3,
 	TEST_SEAMLESS_VRR = 1 << 4,
 	TEST_SEAMLESS_DRRS = 1 << 5,
-	TEST_SEAMLESS_VIRTUAL_RR = 1 << 6,
-	TEST_FASTSET = 1 << 7,
-	TEST_MAXMIN = 1 << 8,
+	TEST_SEAMLESS_VIRTUAL_RR_TOP_DOWN = 1 << 6,
+	TEST_SEAMLESS_VIRTUAL_RR_BOTTOM_UP = 1 << 7,
+	TEST_FASTSET = 1 << 8,
+	TEST_MAXMIN = 1 << 9,
 	TEST_LINK_OFF = 1 << 10,
 	TEST_NEGATIVE = 1 << 11,
 	TEST_FORCE_RR = 1 << 12,
@@ -296,13 +304,82 @@ low_rr_mode_with_same_res(igt_output_t *output, unsigned int vrr_min)
 	return mode;
 }
 
-static void
-virtual_rr_vrr_range_mode(drmModeModeInfo *mode, float virtual_refresh_rate)
+static bool
+virtual_rr_vrr_range_mode(data_t *data, drmModeModeInfo *mode, float virtual_refresh_rate)
 {
 	uint64_t clock_hz = mode->clock * 1000;
+	uint32_t virtual_vtotal;
 
-	mode->vtotal = clock_hz / (mode->htotal * virtual_refresh_rate);
+	virtual_vtotal = clock_hz / (mode->htotal * virtual_refresh_rate);
+	if (is_intel_device(data->drm_fd) && virtual_vtotal > 8192) {
+		igt_info("VTotal (%u) exceeds 8192 at %.2f Hz, skipping\n",
+			 virtual_vtotal, virtual_refresh_rate);
+		return false;
+	}
+
+	mode->vsync_start = virtual_vtotal - (mode->vtotal - mode->vsync_start);
+	mode->vsync_end   = virtual_vtotal - (mode->vtotal - mode->vsync_end);
+	mode->vtotal = virtual_vtotal;
 	mode->vrefresh = virtual_refresh_rate;
+	return true;
+}
+
+/*
+ * Virtual RR modes are derived from the HIGH_RR mode, so they all keep its
+ * pixel clock and every transition stays a fastset. That is only meaningful
+ * on an eDP panel when the mode we start from is the highest one. A panel
+ * with a single mode (a VRR range only) is supported too.
+ *
+ * @same_clock is cleared when another refresh rate uses a different pixel
+ * clock than the start mode.
+ */
+static bool
+virtual_rr_supported(data_t *data, igt_output_t *output, bool *same_clock)
+{
+	drmModeConnector *connector = output->config.connector;
+	drmModeModeInfo *high = &data->switch_modes[HIGH_RR_MODE];
+
+	*same_clock = true;
+
+	if (connector->connector_type != DRM_MODE_CONNECTOR_eDP) {
+		igt_debug("Connector %s is not eDP\n", output->name);
+		return false;
+	}
+
+	/* No usable VRR range: nothing to sweep, and 0 Hz would divide by zero. */
+	if (!data->range.min || data->range.max <= data->range.min) {
+		igt_debug("%s: no usable VRR range (%u-%u Hz)\n",
+			  output->name, data->range.min, data->range.max);
+		return false;
+	}
+
+	for (int i = 0; i < connector->count_modes; i++) {
+		drmModeModeInfo *mode = &connector->modes[i];
+
+		if (mode->hdisplay != high->hdisplay ||
+		    mode->vdisplay != high->vdisplay)
+			continue;
+
+		/* Starting from a lower mode is not allowed. */
+		if (mode->vrefresh > high->vrefresh &&
+		    mode->vrefresh <= data->range.max) {
+			igt_debug("%s: mode %ux%u@%u is higher than the start mode\n",
+				  output->name, mode->hdisplay, mode->vdisplay,
+				  mode->vrefresh);
+			return false;
+		}
+
+		if (mode->vrefresh != high->vrefresh) {
+			igt_debug("Multiple RR panel: %u kHz/%u Hz vs %u kHz/%u Hz (%s clock)\n",
+				  high->clock, high->vrefresh,
+				  mode->clock, mode->vrefresh,
+				  mode->clock == high->clock ? "same" : "different");
+			if (mode->clock != high->clock)
+				*same_clock = false;
+		}
+	}
+
+	return true;
 }
 
 /* Read min and max vrr range from the connector debugfs. */
@@ -991,10 +1068,23 @@ test_seamless_virtual_rr_basic(data_t *data, igt_crtc_t *crtc,
 			       igt_output_t *output, uint32_t flags)
 {
 	uint32_t result;
-	unsigned int vrefresh;
+	int vrefresh;
 	uint64_t rate[] = {0};
-	uint32_t step_size;
+	int start, end, step;
+	bool same_clock, done = false;
 	drmModeModeInfo virtual_mode;
+
+	igt_skip_on_f(!virtual_rr_supported(data, output, &same_clock),
+		      "%s: Needs an eDP panel with a VRR range, starting from its highest mode.\n",
+		      igt_output_name(output));
+
+	/*
+	 * Single mode or identical clocks: both sweeps are allowed.
+	 * Different clocks: only the top-down sweep (high to low) is allowed.
+	 */
+	igt_skip_on_f(!same_clock && (flags & TEST_SEAMLESS_VIRTUAL_RR_BOTTOM_UP),
+		      "%s: Panel modes use different pixel clocks, only top-down is allowed.\n",
+		      igt_output_name(output));
 
 	igt_info("Use HIGH_RR Mode as default\n");
 	kmstest_dump_mode(&data->switch_modes[HIGH_RR_MODE]);
@@ -1007,35 +1097,52 @@ test_seamless_virtual_rr_basic(data_t *data, igt_crtc_t *crtc,
 	 * switch to highest refresh rate mode.
 	 */
 	igt_output_override_mode(output, &data->switch_modes[HIGH_RR_MODE]);
-	igt_assert(igt_display_try_commit_atomic(&data->display, DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0);
+	igt_assert(igt_display_try_commit_atomic(&data->display,
+						 DRM_MODE_PAGE_FLIP_EVENT |
+						 DRM_MODE_ATOMIC_ALLOW_MODESET,
+						 NULL) == 0);
 
 	result = flip_and_measure(data, output, rate, 1, TEST_DURATION_NS);
 	igt_assert_f(result > 75,
 		     "Refresh rate (%u Hz) %"PRIu64"ns: Target threshold not reached, result was %u%%\n",
 		     data->switch_modes[HIGH_RR_MODE].vrefresh, rate[0], result);
 
-	/*
-	 * Calculate step size by considering the no. of steps required to
-	 * reach Vmin to Vmax as 5.
-	 */
-	step_size = (data->range.max - data->range.min) / 5;
-
 	/* Switch to Virtual RR */
 	virtual_mode = *igt_output_get_mode(output);
 
-	for (vrefresh = data->range.min + step_size; vrefresh < data->range.max; vrefresh += step_size) {
-		virtual_rr_vrr_range_mode(&virtual_mode, vrefresh);
+	if (flags & TEST_SEAMLESS_VIRTUAL_RR_TOP_DOWN) {
+		start = data->range.max;
+		end = data->range.min;
+		step = -VIRTUAL_RR_STEP_HZ;
+	} else {
+		start = data->range.min;
+		end = data->range.max;
+		step = VIRTUAL_RR_STEP_HZ;
+	}
 
-		igt_info("Requesting Virtual Mode with Refresh Rate (%u Hz): \n", vrefresh);
+	for (vrefresh = start; !done; vrefresh += step) {
+		/* Clamp the last step, so the end of the range is always tested. */
+		if ((step > 0 && vrefresh >= end) ||
+		    (step < 0 && vrefresh <= end)) {
+			vrefresh = end;
+			done = true;
+		}
+
+		if (!virtual_rr_vrr_range_mode(data, &virtual_mode, vrefresh))
+			continue;
+
+		igt_info("Requesting Virtual Mode with Refresh Rate (%d Hz): \n", vrefresh);
 		kmstest_dump_mode(&virtual_mode);
 
 		igt_output_override_mode(output, &virtual_mode);
+
+		igt_assert(igt_display_try_commit_atomic(&data->display, DRM_MODE_ATOMIC_TEST_ONLY, NULL) == 0);
 		igt_assert(igt_display_try_commit_atomic(&data->display, 0, NULL) == 0);
 
 		rate[0] = igt_kms_frame_time_from_vrefresh(vrefresh);
 		result = flip_and_measure(data, output, rate, 1, TEST_DURATION_NS);
 		igt_assert_f(result > 75,
-			     "Refresh rate (%u Hz) %"PRIu64"ns: Target threshold not reached, result was %u%%\n",
+			     "Refresh rate (%d Hz) %"PRIu64"ns: Target threshold not reached, result was %u%%\n",
 			     vrefresh, rate[0], result);
 	}
 }
@@ -1390,9 +1497,17 @@ int igt_main_args("drs:", long_opts, help_str, opt_handler, &data)
 		igt_subtest_with_dynamic("flip-basic-fastset")
 			run_vrr_test(&data, test_basic, TEST_FASTSET);
 
-		igt_describe("Test to switch to any custom virtual mode in VRR range without modeset.");
-		igt_subtest_with_dynamic("seamless-rr-switch-virtual")
-			run_vrr_test(&data, test_seamless_virtual_rr_basic, TEST_SEAMLESS_VIRTUAL_RR);
+		igt_describe("Switch to every virtual mode in the VRR range, from the highest to the lowest "
+			     "refresh rate, without modeset.");
+		igt_subtest_with_dynamic("seamless-rr-switch-virtual-top-down")
+			run_vrr_test(&data, test_seamless_virtual_rr_basic,
+				     TEST_SEAMLESS_VIRTUAL_RR_TOP_DOWN);
+
+		igt_describe("Switch to every virtual mode in the VRR range, from the lowest to the highest "
+			     "refresh rate, without modeset.");
+		igt_subtest_with_dynamic("seamless-rr-switch-virtual-bottom-up")
+			run_vrr_test(&data, test_seamless_virtual_rr_basic,
+				     TEST_SEAMLESS_VIRTUAL_RR_BOTTOM_UP);
 
 		igt_describe("Test to validate the link-off between active frames in "
 			     "non-PSR operation.");
