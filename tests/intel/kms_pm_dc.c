@@ -125,7 +125,6 @@ typedef struct {
 
 typedef struct {
 	int drm_fd;
-	int msr_fd;
 	int debugfs_fd;
 	int debugfs_root_fd;
 	uint32_t devid;
@@ -948,6 +947,22 @@ static void kms_poll_state_restore(int sig)
 	}
 }
 
+static void require_pc8_plus_residencies(void)
+{
+	int msr_fd = open("/dev/cpu/0/msr", O_RDONLY);
+	bool enabled;
+
+	if (msr_fd < 0 && errno == ENOENT) {
+		igt_require(igt_kmod_load("msr", NULL) == 0);
+		msr_fd = open("/dev/cpu/0/msr", O_RDONLY);
+	}
+	igt_assert_f(msr_fd >= 0, "Can't open /dev/cpu/0/msr.\n");
+
+	enabled = igt_pm_pc8_plus_residencies_enabled(msr_fd);
+	close(msr_fd);
+	igt_require_f(enabled, "PC8+ residencies not supported\n");
+}
+
 int igt_main()
 {
 	data_t data = {};
@@ -964,12 +979,6 @@ int igt_main()
 		igt_require(igt_setup_runtime_pm(data.drm_fd));
 		igt_require(igt_pm_dmc_loaded(data.debugfs_fd));
 		igt_display_require(&data.display, data.drm_fd);
-		/* Make sure our Kernel supports MSR and the module is loaded */
-		igt_require(igt_kmod_load("msr", NULL) == 0);
-
-		data.msr_fd = open("/dev/cpu/0/msr", O_RDONLY);
-		igt_assert_f(data.msr_fd >= 0,
-			     "Can't open /dev/cpu/0/msr.\n");
 		igt_install_exit_handler(kms_poll_state_restore);
 	}
 
@@ -1020,10 +1029,6 @@ int igt_main()
 	igt_describe("Verify DC3CO entry is still functional after a DC6 entry "
 		     "and exit cycle");
 	igt_subtest_with_dynamic("dc3co-after-dc6") {
-
-		igt_require_f(igt_pm_pc8_plus_residencies_enabled(data.msr_fd),
-			      "PC8+ residencies not supported\n");
-
 		for (int i = 0; i < ARRAY_SIZE(dc3co_cases); i++) {
 			const char *name = dc3co_cases[i].name;
 			data.op_psr_mode = dc3co_cases[i].mode;
@@ -1037,6 +1042,7 @@ int igt_main()
 				igt_require(psr_sink_support(data.drm_fd,
 						     data.debugfs_fd,
 						     data.op_psr_mode, NULL));
+				require_pc8_plus_residencies();
 
 				test_dc3co_after_dc6(&data);
 			}
@@ -1081,18 +1087,16 @@ int igt_main()
 		data.op_psr_mode = PSR_MODE_1;
 		igt_require(psr_sink_support(data.drm_fd, data.debugfs_fd,
 					     data.op_psr_mode, NULL));
+		require_pc8_plus_residencies();
 		psr_enable(data.drm_fd, data.debugfs_fd, data.op_psr_mode, NULL);
-		igt_require_f(igt_pm_pc8_plus_residencies_enabled(data.msr_fd),
-			      "PC8+ residencies not supported\n");
 		test_dc_state_psr(&data, IGT_INTEL_CHECK_DC6);
 	}
 
 	igt_describe("This test validates display engine entry to PKGC10 state "
 		     "during extended vblank");
 	igt_subtest("deep-pkgc") {
-		igt_require_f(igt_pm_pc8_plus_residencies_enabled(data.msr_fd),
-			      "PC8+ residencies not supported\n");
 		igt_require(intel_display_ver(data.devid) >= 20);
+		require_pc8_plus_residencies();
 		data.dc3co_fb_format = DRM_FORMAT_XRGB8888;
 		test_deep_pkgc_state(&data);
 	}
@@ -1141,17 +1145,14 @@ int igt_main()
 	igt_describe("This test validates display engine entry to DC6 state "
 		     "while all connectors's DPMS property set to OFF");
 	igt_subtest("dc6-dpms") {
-		igt_require_f(igt_pm_pc8_plus_residencies_enabled(data.msr_fd),
-			      "PC8+ residencies not supported\n");
+		require_pc8_plus_residencies();
 		test_dc_state_dpms(&data, IGT_INTEL_CHECK_DC6);
-
 	}
 
 	igt_describe("This test validates display engine entry to DC9 state");
 	igt_subtest("dc9-dpms") {
 		if (!is_intel_dgfx(data.drm_fd))
-			igt_require_f(igt_pm_pc8_plus_residencies_enabled(data.msr_fd),
-				      "PC8+ residencies not supported\n");
+			require_pc8_plus_residencies();
 		test_dc9_dpms(&data);
 	}
 
@@ -1175,7 +1176,6 @@ int igt_main()
 		free(data.debugfs_dump);
 		close(data.debugfs_fd);
 		close(data.debugfs_root_fd);
-		close(data.msr_fd);
 		display_fini(&data);
 		drm_close_driver(data.drm_fd);
 	}
