@@ -31,7 +31,6 @@
  */
 
 #include "igt.h"
-#include "igt_vec.h"
 #include <math.h>
 
 /**
@@ -122,7 +121,6 @@
 #define MAXMULTIPLANESAMOUNT 2
 #define TEST_MAX_WIDTH 640
 #define TEST_MAX_HEIGHT 480
-#define MAX_TESTED_MODES 8
 #define MULTIPLANE_REFERENCE 0
 #define MULTIPLANE_ROTATED 1
 #define CURSOR_EDGE_SET 16
@@ -191,16 +189,6 @@ typedef struct {
 
 	bool use_native_resolution;
 	bool extended;
-
-	int output_crc_in_use, max_crc_in_use;
-	struct crc_rect_tag {
-		int mode;
-		bool valid;
-		igt_crc_t ref_crc;
-		igt_crc_t flip_crc;
-	} crc_rect[MAX_TESTED_MODES][num_rectangle_types];
-
-	igt_fb_t last_on_screen;
 } data_t;
 
 typedef struct {
@@ -372,6 +360,7 @@ static void cleanup_crtc(data_t *data)
 	remove_fbs(data);
 
 	igt_display_reset(display);
+	igt_remove_fb(data->gfx_fd, &data->fb_flip);
 }
 
 static void prepare_crtc(data_t *data, igt_output_t *output, igt_crtc_t *crtc,
@@ -407,10 +396,11 @@ static void prepare_crtc(data_t *data, igt_output_t *output, igt_crtc_t *crtc,
 	 min_t((km)->vdisplay, (km)->vdisplay, TEST_MAX_HEIGHT)
 
 static void prepare_fbs(data_t *data, igt_output_t *output,
-			igt_plane_t *plane, enum rectangle_type rect, uint32_t format)
+			igt_plane_t *plane, enum rectangle_type rect)
 {
 	drmModeModeInfo *mode;
 	igt_display_t *display = &data->display;
+	struct igt_fb old_flip;
 	unsigned int w, h, ref_w, ref_h, min_w, min_h;
 	uint64_t modifier = data->override_modifier ?: DRM_FORMAT_MOD_LINEAR;
 	uint32_t pixel_format = data->override_fmt ?: DRM_FORMAT_XRGB8888;
@@ -475,59 +465,52 @@ static void prepare_fbs(data_t *data, igt_output_t *output,
 	 */
 	igt_require(igt_display_has_format_mod(display, pixel_format, modifier));
 
-	if (!data->crc_rect[data->output_crc_in_use][rect].valid) {
-		/*
-		* Create a reference software rotated flip framebuffer.
-		*/
-		igt_create_fb(data->gfx_fd, ref_w, ref_h,
-			      pixel_format, modifier, &data->fb_flip);
-		paint_squares(data, data->rotation, &data->fb_flip,
-			flip_opacity);
-		igt_plane_set_fb(plane, &data->fb_flip);
-		if (plane->type != DRM_PLANE_TYPE_CURSOR)
-			igt_plane_set_position(plane, data->pos_x, data->pos_y);
-		igt_display_commit2(display, COMMIT_ATOMIC);
+	old_flip = data->fb_flip;
 
-		if (is_amdgpu_device(data->gfx_fd)) {
-			igt_pipe_crc_collect_crc(
-				data->pipe_crc,
-				&data->crc_rect[data->output_crc_in_use][rect].flip_crc);
-		} else {
-			igt_pipe_crc_get_current(
-				display->drm_fd, data->pipe_crc,
-				&data->crc_rect[data->output_crc_in_use][rect].flip_crc);
-			igt_remove_fb(data->gfx_fd, &data->fb_flip);
-		}
+	/*
+	 * Create a reference software rotated flip framebuffer.
+	 */
+	igt_create_fb(data->gfx_fd, ref_w, ref_h,
+		      pixel_format, modifier, &data->fb_flip);
+	paint_squares(data, data->rotation, &data->fb_flip, flip_opacity);
+	igt_plane_set_fb(plane, &data->fb_flip);
+	if (plane->type != DRM_PLANE_TYPE_CURSOR)
+		igt_plane_set_position(plane, data->pos_x, data->pos_y);
+	igt_display_commit2(display, COMMIT_ATOMIC);
+	igt_remove_fb(data->gfx_fd, &old_flip);
 
-		/*
-		* Create a reference CRC for a software-rotated fb.
-		*/
-		igt_create_fb(data->gfx_fd, ref_w, ref_h, pixel_format,
-			data->override_modifier ?: DRM_FORMAT_MOD_LINEAR, &data->fb_reference);
-		paint_squares(data, data->rotation, &data->fb_reference, 1.0);
-
-		igt_plane_set_fb(plane, &data->fb_reference);
-		if (plane->type != DRM_PLANE_TYPE_CURSOR)
-			igt_plane_set_position(plane, data->pos_x, data->pos_y);
-		igt_display_commit2(display, COMMIT_ATOMIC);
-
-		if (is_amdgpu_device(data->gfx_fd)) {
-			igt_pipe_crc_collect_crc(
-				data->pipe_crc,
-				&data->crc_rect[data->output_crc_in_use][rect].ref_crc);
-			igt_remove_fb(data->gfx_fd, &data->fb_flip);
-		} else {
-			igt_pipe_crc_get_current(
-				display->drm_fd, data->pipe_crc,
-				&data->crc_rect[data->output_crc_in_use][rect].ref_crc);
-		}
-		data->crc_rect[data->output_crc_in_use][rect].valid = true;
+	if (is_amdgpu_device(data->gfx_fd)) {
+		igt_pipe_crc_collect_crc(data->pipe_crc, &data->flip_crc);
+	} else {
+		igt_pipe_crc_get_current(display->drm_fd, data->pipe_crc,
+					 &data->flip_crc);
+		igt_remove_fb(data->gfx_fd, &data->fb_flip);
 	}
 
-	data->last_on_screen = data->fb_flip;
 	/*
-	  * Prepare the non-rotated flip fb.
-	  */
+	 * Create a reference CRC for a software-rotated fb.
+	 */
+	igt_create_fb(data->gfx_fd, ref_w, ref_h, pixel_format,
+		      data->override_modifier ?: DRM_FORMAT_MOD_LINEAR,
+		      &data->fb_reference);
+	paint_squares(data, data->rotation, &data->fb_reference, 1.0);
+
+	igt_plane_set_fb(plane, &data->fb_reference);
+	if (plane->type != DRM_PLANE_TYPE_CURSOR)
+		igt_plane_set_position(plane, data->pos_x, data->pos_y);
+	igt_display_commit2(display, COMMIT_ATOMIC);
+
+	if (is_amdgpu_device(data->gfx_fd)) {
+		igt_pipe_crc_collect_crc(data->pipe_crc, &data->ref_crc);
+		igt_remove_fb(data->gfx_fd, &data->fb_flip);
+	} else {
+		igt_pipe_crc_get_current(display->drm_fd, data->pipe_crc,
+					 &data->ref_crc);
+	}
+
+	/*
+	 * Prepare the non-rotated flip fb.
+	 */
 	igt_create_fb(data->gfx_fd, w, h, pixel_format, modifier,
 		      &data->fb_flip);
 	paint_squares(data, IGT_ROTATION_0, &data->fb_flip,
@@ -546,28 +529,20 @@ static void prepare_fbs(data_t *data, igt_output_t *output,
 
 static void test_single_case(data_t *data, igt_crtc_t *crtc,
 			     igt_output_t *output, igt_plane_t *plane,
-			     enum rectangle_type rect,
-			     uint32_t format, bool test_bad_format)
+			     enum rectangle_type rect, bool test_bad_format)
 {
 	igt_display_t *display = &data->display;
 	igt_crc_t crc_output;
 	int ret;
 
-	igt_debug("Testing case %i on pipe %s, format %s\n", rect,
-		  igt_crtc_name(crtc), igt_format_str(format));
-	prepare_fbs(data, output, plane, rect, format);
+	igt_debug("Testing case %i on pipe %s\n", rect, igt_crtc_name(crtc));
+	prepare_fbs(data, output, plane, rect);
 
 	igt_plane_set_rotation(plane, data->rotation);
 	if (igt_rotation_90_or_270(data->rotation))
 		igt_plane_set_size(plane, data->fb.height, data->fb.width);
 
 	ret = igt_display_try_commit2(display, COMMIT_ATOMIC);
-
-	/*
-	 * Remove this last fb after it was taken out from screen
-	 * to avoid unnecessary delays.
-	 */
-	igt_remove_fb(data->gfx_fd, &data->last_on_screen);
 
 	if (test_bad_format) {
 		igt_pipe_crc_drain(data->pipe_crc);
@@ -585,9 +560,7 @@ static void test_single_case(data_t *data, igt_crtc_t *crtc,
 		igt_pipe_crc_get_current(display->drm_fd, data->pipe_crc,
 								 &crc_output);
 	}
-	igt_assert_crc_equal(
-		&data->crc_rect[data->output_crc_in_use][rect].ref_crc,
-		&crc_output);
+	igt_assert_crc_equal(&data->ref_crc, &crc_output);
 
 	/*
 	 * If flips are requested flip to a different fb and
@@ -616,31 +589,8 @@ static void test_single_case(data_t *data, igt_crtc_t *crtc,
 			igt_pipe_crc_get_current(display->drm_fd, data->pipe_crc,
 									 &crc_output);
 		}
-		igt_assert_crc_equal(&data->crc_rect[data->output_crc_in_use][rect].flip_crc,
-				     &crc_output);
+		igt_assert_crc_equal(&data->flip_crc, &crc_output);
 	}
-}
-
-static bool test_format(data_t *data,
-			struct igt_vec *tested_formats,
-			uint32_t format)
-{
-	if (!igt_fb_supported_format(format))
-		return false;
-
-	if (!is_intel_device(data->gfx_fd) ||
-	    data->extended)
-		return true;
-
-	format = igt_reduce_format(format);
-
-	/* only test each format "class" once */
-	if (igt_vec_index(tested_formats, &format) >= 0)
-		return false;
-
-	igt_vec_push(tested_formats, &format);
-
-	return true;
 }
 
 static bool plane_rotation_requirements(data_t *data, igt_plane_t *plane)
@@ -669,7 +619,6 @@ static bool plane_rotation_requirements(data_t *data, igt_plane_t *plane)
 static void test_plane_rotation(data_t *data, int plane_type, bool test_bad_format)
 {
 	igt_display_t *display = &data->display;
-	drmModeModeInfo *mode;
 	igt_output_t *output;
 	igt_crtc_t *crtc;
 	int pipe_count = 0, connected_outputs = 0;
@@ -689,7 +638,7 @@ static void test_plane_rotation(data_t *data, int plane_type, bool test_bad_form
 
 	for_each_crtc_with_valid_output(display, crtc, output) {
 		igt_plane_t *plane;
-		int i, c;
+		int i;
 
 		igt_display_reset(display);
 
@@ -698,33 +647,6 @@ static void test_plane_rotation(data_t *data, int plane_type, bool test_bad_form
 			continue;
 
 		found = true;
-		mode = igt_output_get_mode(output);
-
-		/*
-		 * Find mode which is in use in connector. If this is mode
-		 * which was not run on earlier we'll end up on zeroed
-		 * struct crc_rect and recalculate reference crcs.
-		 */
-		for (data->output_crc_in_use = 0;
-		     data->output_crc_in_use < data->max_crc_in_use &&
-		     data->crc_rect[data->output_crc_in_use][0].mode != mode->vdisplay;
-		     data->output_crc_in_use++)
-			;
-
-		/*
-		 * This is if there was different mode on different connector
-		 * and this mode was not run on before.
-		 */
-		if (data->crc_rect[data->output_crc_in_use][0].mode != mode->vdisplay) {
-			data->crc_rect[data->output_crc_in_use][0].mode = mode->vdisplay;
-			data->max_crc_in_use++;
-
-			if (data->max_crc_in_use >= MAX_TESTED_MODES)
-				data->max_crc_in_use = MAX_TESTED_MODES - 1;
-		}
-
-		for (c = 0; c < num_rectangle_types; c++)
-			data->crc_rect[data->output_crc_in_use][c].valid = false;
 
 		/* restricting the execution to 2 pipes to reduce execution time*/
 		if (pipe_count == 2 * connected_outputs && !data->extended)
@@ -759,29 +681,8 @@ static void test_plane_rotation(data_t *data, int plane_type, bool test_bad_form
 				data->use_native_resolution = false;
 			}
 
-			if (!data->override_fmt) {
-				struct igt_vec tested_formats;
-				uint32_t format;
-
-				igt_vec_init(&tested_formats, sizeof(uint32_t));
-
-				for_each_plane_format(plane, format) {
-					if (!test_format(data, &tested_formats, format))
-						continue;
-
-					test_single_case(data,
-							 crtc,
-							 output, plane, i,
-							 format, test_bad_format);
-				}
-
-				igt_vec_fini(&tested_formats);
-			} else {
-				test_single_case(data,
-						 crtc,
-						 output, plane, i,
-						 data->override_fmt, test_bad_format);
-			}
+			test_single_case(data, crtc, output, plane, i,
+					 test_bad_format);
 		}
 		if (is_intel_device(data->gfx_fd)) {
 			igt_pipe_crc_stop(data->pipe_crc);
