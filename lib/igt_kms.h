@@ -587,6 +587,9 @@ int  igt_display_drop_events(igt_display_t *display);
 void igt_display_require_output(igt_display_t *display);
 void igt_display_require_output_on_crtc(igt_crtc_t *crtc);
 int igt_display_n_crtcs(igt_display_t *display);
+int igt_assign_crtcs_for_outputs(igt_display_t *display,
+				 igt_output_t **outputs,
+				 igt_crtc_t **crtcs, int max_pairs);
 
 const char *igt_crtc_name(igt_crtc_t *crtc);
 

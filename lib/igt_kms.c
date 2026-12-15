@@ -3806,6 +3806,83 @@ igt_output_t *igt_get_single_output_for_crtc(igt_crtc_t *crtc)
 	return NULL;
 }
 
+static bool match_output_to_crtc(igt_display_t *display,
+				 igt_output_t *output,
+				 igt_output_t **crtc_owner,
+				 uint32_t *visited_mask)
+{
+	igt_crtc_t *crtc;
+
+	_Static_assert(IGT_MAX_PIPES <= 32,
+		       "visited_mask requires IGT_MAX_PIPES <= 32");
+
+	for_each_crtc(display, crtc) {
+		uint32_t bit = 1u << crtc->crtc_index;
+
+		if (*visited_mask & bit)
+			continue;
+		if (!igt_crtc_connector_valid(crtc, output))
+			continue;
+
+		*visited_mask |= bit;
+		if (!crtc_owner[crtc->crtc_index] ||
+		    match_output_to_crtc(display, crtc_owner[crtc->crtc_index],
+					 crtc_owner, visited_mask)) {
+			crtc_owner[crtc->crtc_index] = output;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/**
+ * igt_assign_crtcs_for_outputs:
+ * @display: a pointer to an #igt_display_t structure
+ * @outputs: caller-provided array of at least @max_pairs #igt_output_t pointers
+ * @crtcs: caller-provided array of at least @max_pairs #igt_crtc_t pointers
+ * @max_pairs: maximum number of output/CRTC pairs to assign
+ *
+ * Find a maximum-cardinality 1:1 assignment of connected outputs to distinct
+ * CRTCs respecting each connector's valid CRTC mask, up to @max_pairs.
+ * Does not modify pending display state.
+ *
+ * Returns: Number of assigned output/CRTC pairs written to @outputs and @crtcs.
+ */
+int igt_assign_crtcs_for_outputs(igt_display_t *display,
+				 igt_output_t **outputs,
+				 igt_crtc_t **crtcs, int max_pairs)
+{
+	igt_output_t *crtc_owner[IGT_MAX_PIPES] = { NULL };
+	igt_output_t *output;
+	igt_crtc_t *crtc;
+	int n_pairs = 0;
+
+	if (!display->n_outputs || !display->n_crtcs || max_pairs <= 0)
+		return 0;
+
+	for_each_connected_output(display, output) {
+		uint32_t visited_mask = 0;
+
+		if (match_output_to_crtc(display, output, crtc_owner,
+					 &visited_mask)) {
+			if (++n_pairs == max_pairs)
+				break;
+		}
+	}
+
+	n_pairs = 0;
+	for_each_crtc(display, crtc) {
+		if (crtc_owner[crtc->crtc_index]) {
+			outputs[n_pairs] = crtc_owner[crtc->crtc_index];
+			crtcs[n_pairs] = crtc;
+			n_pairs++;
+		}
+	}
+
+	return n_pairs;
+}
+
 static igt_output_t *igt_crtc_get_output(igt_crtc_t *crtc)
 {
 	igt_display_t *display = crtc->display;
