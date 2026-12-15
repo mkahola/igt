@@ -83,20 +83,45 @@ static void run_test(data_t *data, igt_output_t **outputs,
 	uint16_t width = 0, height = 0;
 	igt_plane_t *plane;
 	drmModeModeInfo *mode;
+	bool fitted;
 	int i;
 
 	reset_test_state(data);
 
 	for (i = 0; i < n_pairs; i++) {
-		mode = igt_output_get_mode(outputs[i]);
-		igt_assert(mode);
-
-		width = max(width, mode->hdisplay);
-		height = max(height, mode->vdisplay);
+		for_each_connector_mode(outputs[i], mode) {
+			width = max(width, mode->hdisplay);
+			height = max(height, mode->vdisplay);
+		}
 	}
+	igt_assert(width && height);
 
 	igt_create_pattern_fb(data->drm_fd, width, height, DRM_FORMAT_XRGB8888,
 			      DRM_FORMAT_MOD_LINEAR, &data->fb);
+
+	/*
+	 * Fit simultaneous modes within available bandwidth with primary
+	 * planes attached before collecting reference CRCs, so both reference
+	 * and simultaneous commits use the same fitted modes.
+	 */
+	for (i = 0; i < n_pairs; i++) {
+		plane = igt_crtc_get_plane_type(crtcs[i],
+						DRM_PLANE_TYPE_PRIMARY);
+
+		igt_output_set_crtc(outputs[i], crtcs[i]);
+		igt_plane_set_fb(plane, &data->fb);
+	}
+
+	fitted = igt_fit_modes_in_bw(display);
+	igt_require(intel_pipe_output_combo_valid(display));
+	igt_assert_f(fitted, "Unable to fit modes in bw\n");
+
+	for (i = 0; i < n_pairs; i++) {
+		plane = igt_crtc_get_plane_type(crtcs[i],
+						DRM_PLANE_TYPE_PRIMARY);
+		igt_plane_set_fb(plane, NULL);
+		igt_output_set_crtc(outputs[i], NULL);
+	}
 
 	/* Collect reference CRC by committing individually on each output */
 	for (i = 0; i < n_pairs; i++) {
@@ -151,6 +176,7 @@ static void run_test(data_t *data, igt_output_t **outputs,
 						DRM_PLANE_TYPE_PRIMARY);
 		igt_plane_set_fb(plane, NULL);
 		igt_output_set_crtc(outputs[i], NULL);
+		igt_output_override_mode(outputs[i], NULL);
 	}
 
 	igt_display_commit2(display, COMMIT_ATOMIC);
