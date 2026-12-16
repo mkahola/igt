@@ -3,7 +3,7 @@
 
 #include "gpgpu_shader.h"
 
-#define MD5_SUM_IGA64_ASMS b695279316f790e0c7c0ba9a6427e970
+#define MD5_SUM_IGA64_ASMS 6b0b6d240086adcb6ac96a61f002839e
 
 struct iga64_template const iga64_code_read_a64_d32[] = {
 	{ .gfx_ver = 2000, .size = 40, .code = (const uint32_t []) {
@@ -753,13 +753,8 @@ struct iga64_template const iga64_code_eot[] = {
 };
 
 struct iga64_template const iga64_code_nop[] = {
-	{ .gfx_ver = 1250, .size = 8, .code = (const uint32_t []) {
+	{ .gfx_ver = 0, .size = 4, .code = (const uint32_t []) {
 		0x00000060, 0x00000000, 0x00000000, 0x00000000,
-		0x80000901, 0x00010000, 0x00000000, 0x00000000,
-	}},
-	{ .gfx_ver = 0, .size = 8, .code = (const uint32_t []) {
-		0x00000060, 0x00000000, 0x00000000, 0x00000000,
-		0x80000101, 0x00010000, 0x00000000, 0x00000000,
 	}}
 };
 
