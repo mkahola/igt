@@ -756,9 +756,9 @@ void gpgpu_shader__write_aip(struct gpgpu_shader *shdr, uint32_t y_offset)
 {
 	emit_iga64_code(shdr, media_block_write_aip, R"(
 // Payload
-(W)	mov(1)		r5.0:ud		cr0.2:ud
-	SET_THREAD_SPACE_ADDR(r4, 0, ARG(0):ud, 4)
-(W)	STORE_SPACE_DW(r4, r5)
+(W)	mov(1)		r7.0:ud		cr0.2:ud
+	SET_THREAD_SPACE_ADDR(r6, 0, ARG(0):ud, 4)
+(W)	STORE_SPACE_DW(r6, r7)
 	)", y_offset);
 }
 
