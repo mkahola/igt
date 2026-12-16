@@ -719,7 +719,7 @@ void gpgpu_shader__common_target_write(struct gpgpu_shader *shdr,
 (W)	mov(1)		r31.2:ud	ARG(3):ud
 (W)	mov(1)		r31.3:ud	ARG(4):ud
 	SET_SHARED_SPACE_ADDR(r30, ARG(0):ud, 16)
-(W)	STORE_SPACE_DW(r30, r31)
+(W)	STORE_SPACE_OW(r30, r31)
 	)", y_offset, value[0], value[1], value[2], value[3]);
 }
 
