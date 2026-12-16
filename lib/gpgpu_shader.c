@@ -880,17 +880,18 @@ void gpgpu_shader__end_system_routine_step_if_eq(struct gpgpu_shader *shdr,
 {
 	emit_iga64_code(shdr, end_system_routine_step_if_eq, R"(
 (W)	or(1)		cr0.0:ud	cr0.0:ud	0x8000:ud
-(W)	and(1)		cr0.1:ud	cr0.1:ud	ARG(0):ud
+(W)	and(1)		cr0.1:ud	cr0.1:ud	ARG(2):ud
 	SET_SHARED_SPACE_ADDR(r30, ARG(0):ud, 4)
 (W)	LOAD_SPACE_DW(r31, r30)
 // clear the flag register
 (W)	mov(1)		f0.0:ud		0x0:ud
-(W)	cmp(1)(ne)f0.0	null:ud		r31.0:ud	ARG(2):ud
+(W)	cmp(1)(ne)f0.0	null:ud		r31.0:ud	ARG(1):ud
 (W&f0.0)and(1)		cr0.1:ud	cr0.1:ud	ARG(3):ud
 // return to an application
 (W)	and(1)		cr0.0:ud	cr0.0:ud	0x7FFFFFFD:ud
-	)", 0x807fffff, /* leave breakpoint exception */
-	y_offset, value, 0x7fffff /* clear all exceptions */ );
+	)", y_offset, value,
+	0x807fffff, /* leave breakpoint exception */
+	0x7fffff /* clear all exceptions */ );
 }
 
 /**
